@@ -13,11 +13,29 @@ from typing import Any
 
 from .base import Engine, Reply, ToolCall
 
+
+def _ipv4_fallback_client():
+    """An HTTP client that still works where IPv6 is handed out but goes nowhere.
+
+    Browsers and curl quietly fall back to IPv4 on such networks; this client
+    does not, so every request would hang. Binding to an IPv4 source address
+    makes the IPv6 attempts fail at once and the IPv4 address is used.
+    """
+    from openai import DefaultHttpxClient
+    try:
+        import httpx2 as httpx
+    except ImportError:  # older openai releases ship plain httpx
+        import httpx
+    return DefaultHttpxClient(transport=httpx.HTTPTransport(local_address="0.0.0.0"))
+
 # base_url, default model, env var holding the key, where to get one
 PRESETS: dict[str, dict[str, Any]] = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-3.8-flash",
+        # Same order as the phone app. gemini-3.8-flash stays as a last resort:
+        # on 2026-12-22 it gave no answer within 55 s on every key.
+        "model": "gemini-3.5-flash-lite",
+        "backups": ["gemini-3.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
         "api_key_env": "GEMINI_API_KEY",
         "signup": "https://aistudio.google.com/apikey",
     },
@@ -77,8 +95,17 @@ class OpenAICompatEngine(Engine):
         if env_var and not key:
             raise RuntimeError(self.describe_missing_key(env_var, preset.get("signup", "")))
 
+        # Models tried in order: the chosen one first, then the preset's backups
+        # (the same ones the phone app falls back to). The first one that
+        # answers is remembered, so a slow or busy model costs one wait only.
+        self.models = [self.model] + [m for m in preset.get("backups", []) if m != self.model]
+
         # Ollama needs no key but the client insists on a non-empty string.
-        self.client = OpenAI(api_key=key or "not-needed", base_url=base)
+        self.client = OpenAI(api_key=key or "not-needed", base_url=base,
+                             http_client=_ipv4_fallback_client(),
+                             # with backups, move on quickly instead of retrying one model
+                             max_retries=0 if len(self.models) > 1 else 2,
+                             timeout=30 if len(self.models) > 1 else 120)
 
     # --- translation to the OpenAI dialect ---------------------------------
 
@@ -107,6 +134,7 @@ class OpenAICompatEngine(Engine):
                 if m.get("tool_calls"):
                     entry["tool_calls"] = [
                         {
+                            **c.extra,
                             "id": c.id,
                             "type": "function",
                             "function": {"name": c.name, "arguments": json.dumps(c.args)},
@@ -123,13 +151,28 @@ class OpenAICompatEngine(Engine):
     # --- the request -------------------------------------------------------
 
     def complete(self, system, messages, tools) -> Reply:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            messages=self._messages(system, messages),
-            tools=self._tools(tools),
-            tool_choice="auto",
-        )
+        from openai import APIConnectionError, APIStatusError
+
+        for i, model in enumerate(self.models):
+            try:
+                response = self.client.chat.completions.create(
+                    model=model,
+                    max_tokens=self.max_tokens,
+                    messages=self._messages(system, messages),
+                    tools=self._tools(tools),
+                    tool_choice="auto",
+                )
+                break
+            except (APIConnectionError, APIStatusError) as e:
+                # Busy (429/5xx), unknown model (404) or no answer in time:
+                # try the next model. Anything else, or the last model, is real.
+                status = getattr(e, "status_code", None)
+                if i == len(self.models) - 1 or status not in (None, 404, 429, 500, 502, 503, 504):
+                    raise
+        if model != self.models[0]:
+            self.models.remove(model)
+            self.models.insert(0, model)
+        self.model = model
         choice = response.choices[0].message
 
         calls: list[ToolCall] = []
@@ -144,6 +187,7 @@ class OpenAICompatEngine(Engine):
                 args = {}
             if not isinstance(args, dict):
                 args = {}
-            calls.append(ToolCall(id=call.id, name=call.function.name, args=args))
+            calls.append(ToolCall(id=call.id, name=call.function.name, args=args,
+                                  extra=dict(getattr(call, "model_extra", None) or {})))
 
         return Reply(text=(choice.content or "").strip(), tool_calls=calls)

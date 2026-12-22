@@ -22,6 +22,9 @@ class ToolCall:
     id: str
     name: str
     args: dict[str, Any]
+    # Provider fields that must go back unchanged with the call, such as
+    # Gemini's thought signature (without it Gemini refuses the next turn).
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
